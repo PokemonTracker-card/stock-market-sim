@@ -1,0 +1,19 @@
+{
+  "name": "stock-market-sim",
+  "version": "1.0.0",
+  "description": "PaperTrade: a multi-user stock market simulator with $2,500 virtual cash, real market prices, portfolio P/L and a leaderboard.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "express": "^5.3.0",
+    "pg": "^8.23.1"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}
