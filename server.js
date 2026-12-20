@@ -118,6 +118,11 @@ ${body}
 <footer class="wrap foot">Virtual money only — not investment advice. Prices from Yahoo Finance (Stooq fallback), refreshed every ~${Math.round(quotes.QUOTE_TTL_MS / 1000)}s; may be delayed up to 15 min by the exchange feed. Trades fill at the last price; outside market hours that is the last close.</footer>
 <script src="/static/app.js" defer></script></body></html>`;
 }
+// Usernames: 3-20 chars of letters, numbers, _ . - and single inner spaces (no leading/trailing/double spaces).
+const USERNAME_RE = /^(?=.{3,20}$)[A-Za-z0-9_.\-]+(?: [A-Za-z0-9_.\-]+)*$/;
+const USERNAME_PATTERN = '[A-Za-z0-9_.\\-]+(?: [A-Za-z0-9_.\\-]+)*';
+const USERNAME_HELP = 'Username must be 3–20 characters: letters, numbers, spaces, _ . - (no leading, trailing or double spaces)';
+const normUsername = (v) => String(v || '').trim();
 const qs = (o) => '?' + new URLSearchParams(o).toString();
 
 // ---------- portfolio valuation ----------
@@ -168,7 +173,7 @@ function authPage(req, mode, { err, username = '' } = {}) {
   <h1>${signup ? 'Create your account' : 'Welcome back'}</h1>
   <p class="muted">${signup ? `You'll start with ${usd(STARTING_CASH)} in virtual cash.` : 'Log in to your trading account.'}</p>
   <form method="post" action="/${mode}${next ? qs({ next }) : ''}" class="stack">
-    <label>Username<input name="username" value="${esc(username)}" autocomplete="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_.\\-]{3,20}" autocapitalize="none" spellcheck="false"></label>
+    <label>Username<input name="username" value="${esc(username)}" autocomplete="username" required minlength="3" maxlength="20" pattern="${USERNAME_PATTERN}" title="${USERNAME_HELP}" autocapitalize="none" spellcheck="false"></label>
     <label>Password<input name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" required minlength="${signup ? 8 : 1}" maxlength="200"></label>
     ${signup ? '<label>Confirm password<input name="password2" type="password" autocomplete="new-password" required minlength="8" maxlength="200"></label>' : ''}
     <button class="btn" type="submit">${signup ? 'Sign up' : 'Log in'}</button>
@@ -184,7 +189,7 @@ app.post('/signup', async (req, res, next) => {
     const username = String(req.body.username || '').trim();
     const password = String(req.body.password || '');
     if (rateLimit('signup:' + req.ip, 10, 3600e3)) return res.status(429).send(authPage(req, 'signup', { err: 'Too many sign-ups from this network. Try again later.', username }));
-    if (!/^[A-Za-z0-9_.\-]{3,20}$/.test(username)) return res.status(400).send(authPage(req, 'signup', { err: 'Username must be 3–20 characters: letters, numbers, _ . -', username }));
+    if (!USERNAME_RE.test(username)) return res.status(400).send(authPage(req, 'signup', { err: USERNAME_HELP + '.', username }));
     if (password.length < 8 || password.length > 200) return res.status(400).send(authPage(req, 'signup', { err: 'Password must be at least 8 characters.', username }));
     if (password !== String(req.body.password2 || '')) return res.status(400).send(authPage(req, 'signup', { err: 'Passwords do not match.', username }));
     let user;
@@ -285,9 +290,39 @@ app.get('/history', requireUser, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// Direct quote links: /quote/FBET, /quote/final%20bet, /quote/AAPL -> the trade/quote page
+app.get('/quote/:sym', async (req, res, next) => {
+  try {
+    const raw = String(req.params.sym || '');
+    const sym = quotes.isFbetExact(raw) ? 'FBET' : quotes.normSymbol(raw);
+    if (!sym) return res.status(404).send(layout(req, { title: 'Not found', body: '<div class="card"><h1>No quote found</h1><p><a href="/trade">Search for a stock</a></p></div>' }));
+    if (raw !== sym) return res.redirect(301, '/quote/' + encodeURIComponent(sym));
+    let q = null, qErr = null;
+    try { q = await quotes.getQuote(sym); if (!q) qErr = 'No quote found for "' + sym + '". Check the ticker symbol.'; }
+    catch (e) { qErr = 'Market data is temporarily unavailable. Please try again in a moment.'; }
+    if (!q) return res.status(404).send(layout(req, { title: 'Not found', body: '<div class="card"><h1>' + esc(qErr) + '</h1><p><a href="/trade">Search for a stock</a></p></div>' }));
+    const u = req.user;
+    let owned = null;
+    if (u) {
+      const { rows } = await pool.query('SELECT shares, cost_basis FROM holdings WHERE user_id=$1 AND symbol=$2', [u.id, q.symbol]);
+      owned = rows[0] || null;
+    }
+    const action = u
+      ? '<p><a class="btn" href="/trade?symbol=' + encodeURIComponent(q.symbol) + '">Buy / Sell ' + esc(q.symbol) + '</a>' + (owned ? ' <span class="muted">You own ' + shr(owned.shares) + ' sh</span>' : '') + '</p>'
+      : '<p class="muted"><a href="/login?next=' + encodeURIComponent('/quote/' + q.symbol) + '">Log in</a> or <a href="/signup">sign up</a> to trade ' + esc(q.symbol) + '.</p>';
+    res.send(layout(req, { title: q.symbol + ' · ' + q.name, active: 'trade', body:
+      '<section class="card quote" data-symbol="' + esc(q.symbol) + '">' +
+      '<div class="qhead"><div><h2>' + esc(q.symbol) + ' <span class="muted small">' + esc(q.exchange) + '</span></h2><div class="muted">' + esc(q.name) + '</div></div>' +
+      '<div class="qprice"><b id="qp">' + usd(q.price) + '</b><span class="' + cls(q.change) + '">' + sgnUsd(q.change) + ' (' + pct(q.changePct) + ')</span><span class="muted small">as of ' + fmtTime(q.marketTime) + (q.stale ? ' · stale' : '') + ' · ' + esc(q.source) + '</span></div></div>' +
+      '<div class="chart-box"><div class="ranges">' + ['1d', '5d', '1mo', '6mo', '1y', '5y'].map((r) => '<button type="button" data-range="' + r + '" class="' + (r === '1mo' ? 'on' : '') + '">' + r.toUpperCase() + '</button>').join('') + '<span id="chartInfo" class="small"></span></div><div id="chart" class="chart"><div class="muted small">Loading chart…</div></div></div>' +
+      '<dl class="facts"><div><dt>Day range</dt><dd>' + usd(q.dayLow) + ' – ' + usd(q.dayHigh) + '</dd></div><div><dt>52-wk range</dt><dd>' + usd(q.low52) + ' – ' + usd(q.high52) + '</dd></div><div><dt>Prev close</dt><dd>' + usd(q.prevClose) + '</dd></div><div><dt>Volume</dt><dd>' + (q.volume != null ? Number(q.volume).toLocaleString('en-US') : '—') + '</dd></div></dl>' +
+      action + '</section>' }));
+  } catch (e) { next(e); }
+});
+
 app.get('/trade', requireUser, async (req, res, next) => {
   try {
-    const sym = quotes.normSymbol(req.query.symbol);
+    const sym = quotes.isFbetExact(req.query.symbol) ? 'FBET' : quotes.normSymbol(req.query.symbol);
     const u = req.user;
     let q = null, qErr = null;
     if (req.query.symbol && !sym) qErr = 'That doesn\'t look like a valid ticker symbol.';
@@ -344,7 +379,7 @@ ${quoteHtml}` }));
 
 class UserError extends Error {}
 app.post('/trade', requireUser, async (req, res, next) => {
-  const sym = quotes.normSymbol(req.body.symbol);
+  const sym = quotes.isFbetExact(req.body.symbol) ? 'FBET' : quotes.normSymbol(req.body.symbol);
   const back = (params) => res.redirect('/trade' + qs({ symbol: sym || '', ...params }));
   try {
     const side = req.body.side === 'SELL' ? 'SELL' : req.body.side === 'BUY' ? 'BUY' : null;
@@ -438,6 +473,11 @@ app.get('/account', requireUser, (req, res) => {
 <form method="post" action="/account/reset" class="stack narrow" data-confirm="Reset your account? All holdings and history will be erased.">
 <label>Confirm with your password<input type="password" name="password" required autocomplete="current-password"></label>
 <button class="btn warn" type="submit">Reset to ${usd(STARTING_CASH)}</button></form></section>
+<section class="card"><h2>Change username</h2>
+<form method="post" action="/account/username" class="stack narrow">
+<label>New username<input name="username" value="${esc(u.username)}" required minlength="3" maxlength="20" pattern="${USERNAME_PATTERN}" title="${USERNAME_HELP}" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+<label>Current password<input type="password" name="password" required autocomplete="current-password"></label>
+<button class="btn ghost" type="submit">Update username</button></form></section>
 <section class="card"><h2>Change password</h2>
 <form method="post" action="/account/password" class="stack narrow">
 <label>Current password<input type="password" name="password" required autocomplete="current-password"></label>
@@ -465,6 +505,21 @@ app.post('/account/reset', requireUser, async (req, res, next) => {
     res.redirect('/portfolio' + qs({ ok: `Account reset. You have ${usd(STARTING_CASH)} to invest.` }));
   } catch (e) { next(e); }
 });
+app.post('/account/username', requireUser, async (req, res, next) => {
+  try {
+    const nu = normUsername(req.body.username);
+    if (rateLimit('rename:' + req.user.id, 10, 3600e3)) return res.redirect('/account' + qs({ err: 'Too many username changes. Try again later.' }));
+    if (!(await checkPw(req))) return res.redirect('/account' + qs({ err: 'Current password is wrong — username not changed.' }));
+    if (!USERNAME_RE.test(nu)) return res.redirect('/account' + qs({ err: USERNAME_HELP + '.' }));
+    if (nu === req.user.username) return res.redirect('/account' + qs({ err: 'That is already your username.' }));
+    const { rows } = await pool.query('SELECT id FROM users WHERE lower(username)=lower($1) AND id<>$2', [nu, req.user.id]);
+    if (rows[0]) return res.redirect('/account' + qs({ err: 'That username is taken.' }));
+    try { await pool.query('UPDATE users SET username=$1 WHERE id=$2', [nu, req.user.id]); }
+    catch (e) { if (e.code === '23505') return res.redirect('/account' + qs({ err: 'That username is taken.' })); throw e; }
+    res.redirect('/account' + qs({ ok: 'Username changed to ' + nu + '.' }));
+  } catch (e) { next(e); }
+});
+
 app.post('/account/password', requireUser, async (req, res, next) => {
   try {
     const np = String(req.body.newpassword || '');

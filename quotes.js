@@ -14,6 +14,36 @@ function normSymbol(s) {
   return SYM_RE.test(sym) ? sym : null;
 }
 
+// ---------- secret synthetic stock: Final Bet (FBET) ----------
+// $10.00 on Dec 20, 2026 (America/New_York), +$10.00 every day at midnight ET. Never hits Yahoo/Stooq.
+const FBET = { symbol: 'FBET', name: 'Final Bet', start: Date.UTC(2026, 11, 20), base: 10, step: 10 };
+const nyFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+function nyDayIndex(t) {
+  const p = Object.fromEntries(nyFmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+  return Math.round((Date.UTC(+p.year, +p.month - 1, +p.day) - FBET.start) / 864e5);
+}
+function fbetPrice(t = Date.now()) { return FBET.base + FBET.step * Math.max(0, nyDayIndex(t)); }
+function isFbetExact(s) { const v = String(s || '').trim().toLowerCase(); return v === 'fbet' || v === 'final bet'; }
+function fbetQuote(now = Date.now()) {
+  const price = fbetPrice(now);
+  const day = nyDayIndex(now);
+  const prevClose = day >= 1 ? FBET.base + FBET.step * (day - 1) : price;
+  const change = price - prevClose;
+  return {
+    symbol: FBET.symbol, name: FBET.name, price, prevClose, change, changePct: prevClose ? (change / prevClose) * 100 : 0,
+    currency: 'USD', exchange: 'Secret', type: 'EQUITY', dayHigh: price, dayLow: price,
+    high52: price, low52: FBET.base, volume: null, marketTime: now, source: 'PaperTrade',
+  };
+}
+function fbetChart(range, now = Date.now()) {
+  const spans = { '1d': 864e5, '5d': 5 * 864e5, '1mo': 30 * 864e5, '6mo': 182 * 864e5, '1y': 365 * 864e5, '5y': 5 * 365 * 864e5 };
+  const n = range === '1d' ? 78 : range === '5d' ? 120 : range === '1mo' ? 120 : 200;
+  const from = now - spans[range];
+  const pts = [];
+  for (let i = 0; i <= n; i++) { const t = Math.round(from + (i / n) * (now - from)); pts.push([t, fbetPrice(t)]); }
+  return { symbol: FBET.symbol, range, points: pts };
+}
+
 async function fetchJson(url, timeoutMs = 8000) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
@@ -100,8 +130,9 @@ async function loadQuote(sym) {
 
 // Returns quote object, or null if the symbol is unknown. Throws if all sources are unreachable.
 async function getQuote(symbol, { maxAgeMs = QUOTE_TTL_MS } = {}) {
-  const sym = normSymbol(symbol);
+  const sym = isFbetExact(symbol) ? FBET.symbol : normSymbol(symbol);
   if (!sym) return null;
+  if (sym === FBET.symbol) return fbetQuote();
   const hit = cache.get(sym);
   if (hit && Date.now() - hit.at < maxAgeMs) return hit.quote;
   if (inflight.has(sym)) return inflight.get(sym);
@@ -136,10 +167,13 @@ async function getQuotes(symbols) {
 async function search(q) {
   q = String(q || '').trim();
   if (!q) return [];
+  // FBET is secret: only an exact symbol or exact name reveals it, and it is never suggested otherwise.
+  if (isFbetExact(q)) return [{ symbol: FBET.symbol, name: FBET.name, exchange: 'Secret', type: 'Stock' }];
   const { body } = await fetchJson(`https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0&listsCount=0`);
   const quotes = (body && body.quotes) || [];
   return quotes
     .filter((x) => x.symbol && ['EQUITY', 'ETF', 'MUTUALFUND', 'INDEX', 'CRYPTOCURRENCY'].includes(x.quoteType) && x.quoteType !== 'INDEX')
+    .filter((x) => String(x.symbol).toUpperCase() !== FBET.symbol)
     .map((x) => ({ symbol: x.symbol, name: x.longname || x.shortname || x.symbol, exchange: x.exchDisp || x.exchange || '', type: x.typeDisp || x.quoteType }))
     .slice(0, 8);
 }
@@ -148,6 +182,7 @@ async function getChart(symbol, range = '1mo') {
   const sym = normSymbol(symbol);
   const allowed = { '1d': '5m', '5d': '30m', '1mo': '1d', '6mo': '1d', '1y': '1d', '5y': '1wk' };
   if (!sym || !allowed[range]) return null;
+  if (sym === FBET.symbol) return fbetChart(range);
   const key = `${sym}|${range}`;
   const hit = chartCache.get(key);
   if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.data;
@@ -162,4 +197,4 @@ async function getChart(symbol, range = '1mo') {
   return data;
 }
 
-module.exports = { getQuote, getQuotes, search, getChart, normSymbol, QUOTE_TTL_MS };
+module.exports = { getQuote, getQuotes, search, getChart, normSymbol, QUOTE_TTL_MS, fbetPrice, fbetQuote, fbetChart, isFbetExact };
